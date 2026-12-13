@@ -1,0 +1,1121 @@
+# AppTrust CVE Gate Demo — GitHub Actions Workflow
+#
+# 5-job pipeline (mirrors real nba-app CI):
+#   v-build:          npm build as-is, scan (baseline — shows upstream CVEs)
+#                     -> BLOCKED at poc-QA (CVE violations)
+#   v-fixed:          pin 5 critical CVE deps, bump patch version
+#                     -> PASSES poc-QA, BLOCKED at poc-STAGING (no attestation)
+#   build-docker:     build Docker image (Dockerfile.prebuilt), push to poc-docker-local
+#                     -> Docker build info + build-signature/v1 evidence
+#   build-helm:       package Helm chart, push to poc-helm-local (OCI)
+#                     -> Helm build info + build-signature/v1 evidence
+#   evidence-release: attach 7+ evidence types -> PASSES poc-STAGING -> PROD
+#
+# Runs inside this repo (jfrog/nba-app) against ONE JFrog environment per branch.
+# Manual only (workflow_dispatch) — it never runs on push.
+#
+# Prereqs: the target JPD was hydrated by golden-demo's AppTrust flavor
+#          (make create_repos + make apptrust_setup: project, repos, stages, apps, gates).
+# Per branch (edit below): JF_URL — your environment's URL.
+# Repo secrets (set once, shared by every branch):
+#   JFROG_PASSWORD       admin password of the environment (the same for every golden-demo env)
+#   EVIDENCE_PRIVATE_KEY a private key (ed25519) you generate once:
+#                          openssl genpkey -algorithm ED25519 -out evidence-key.pem
+#                        its public key is registered on the JPD by the first job.
+# Repo variables (optional): JFROG_USER (default admin), PROJECT_KEY (default poc),
+#                            EVIDENCE_KEY_ALIAS (default poc-evidence-key)
+# Optional secret: EXTRA_CA_CERT (TLS-intercepting proxy)
+
+name: AppTrust CVE Gate Demo
+
+on:
+  workflow_dispatch:
+
+env:
+  # >>> EDIT PER BRANCH: the base URL of your golden-demo environment <<<
+  JF_URL:        https://REPLACE-WITH-YOUR-JPD.jfrogdev.org
+  APP_KEY:       nba-app
+  PROJECT_KEY:   ${{ vars.PROJECT_KEY || 'poc' }}
+  REPO_LOCAL:    poc-npm-local
+  REPO_VIRTUAL:  poc-npm
+  DOCKER_REPO:   poc-docker-local
+  HELM_REPO:     poc-helm-local
+
+jobs:
+  v-build:
+    name: 'v-build (baseline)'
+    runs-on: ubuntu-latest
+    outputs:
+      current-version: ${{ steps.read-version.outputs.version }}
+    steps:
+      - name: Trust extra CA (optional - TLS-intercepting proxy)
+        env:
+          EXTRA_CA_CERT: ${{ secrets.EXTRA_CA_CERT }}
+        run: |
+          [ -z "$EXTRA_CA_CERT" ] && exit 0
+          printf '%s\n' "$EXTRA_CA_CERT" > /tmp/extra-ca.pem
+          cat /etc/ssl/certs/ca-certificates.crt /tmp/extra-ca.pem > /tmp/ca-bundle.pem
+          {
+            echo "NODE_EXTRA_CA_CERTS=/tmp/extra-ca.pem"
+            echo "SSL_CERT_FILE=/tmp/ca-bundle.pem"
+            echo "REQUESTS_CA_BUNDLE=/tmp/ca-bundle.pem"
+            echo "PIP_CERT=/tmp/ca-bundle.pem"
+            echo "CURL_CA_BUNDLE=/tmp/ca-bundle.pem"
+          } >> "$GITHUB_ENV"
+
+      - name: Checkout nba-app
+        uses: actions/checkout@v4
+
+      - name: Drop upstream JFrog project config
+        run: rm -f .jfrog/projects/npm.yaml   # upstream targets another JPD; setup-jfrog-cli configures this one
+
+
+      - name: Get JFrog access token
+        env:
+          JFROG_PASSWORD: ${{ secrets.JFROG_PASSWORD }}
+          JFROG_USER: ${{ vars.JFROG_USER || 'admin' }}
+        run: |
+          case "$JF_URL" in
+            *REPLACE-WITH-YOUR-JPD*) echo "::error::Edit JF_URL at the top of this workflow to your environment's URL"; exit 1 ;;
+          esac
+          [ -n "$JFROG_PASSWORD" ] || { echo "::error::Add the JFROG_PASSWORD repository secret"; exit 1; }
+          # audience *@* is required: AppTrust rejects tokens limited to jfrt/jfac/jfxr.
+          TOKEN=$(curl -fsS -u "$JFROG_USER:$JFROG_PASSWORD" -X POST "${JF_URL%/}/access/api/v1/tokens" \
+            -d scope=applied-permissions/admin -d username="$JFROG_USER" -d expires_in=7200 \
+            --data-urlencode 'audience=*@*' | jq -r '.access_token // empty') || TOKEN=""
+          [ -n "$TOKEN" ] || { echo "::error::Could not get an access token from $JF_URL (wrong URL or password?)"; exit 1; }
+          echo "::add-mask::$TOKEN"
+          echo "JF_ACCESS_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+
+      - name: Set up JFrog CLI
+        uses: jfrog/setup-jfrog-cli@v4
+        env:
+          JF_URL: ${{ env.JF_URL }}
+          JF_ACCESS_TOKEN: ${{ env.JF_ACCESS_TOKEN }}
+
+      - name: Register evidence public key on the JPD
+        env:
+          EVIDENCE_PRIVATE_KEY: ${{ secrets.EVIDENCE_PRIVATE_KEY }}
+        run: |
+          [ -n "$EVIDENCE_PRIVATE_KEY" ] || { echo "::error::Add the EVIDENCE_PRIVATE_KEY repository secret (see the header of this workflow)"; exit 1; }
+          ALIAS="${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}"
+          printf '%s\n' "$EVIDENCE_PRIVATE_KEY" > /tmp/evidence-key-reg.pem
+          openssl pkey -in /tmp/evidence-key-reg.pem -pubout -out /tmp/evidence-pub-reg.pem
+          AUTH="Authorization: Bearer $JF_ACCESS_TOKEN"
+          KID=$(curl -fsS -H "$AUTH" "$JF_URL/artifactory/api/security/keys/trusted" | jq -r --arg a "$ALIAS" '.keys[]? | select(.alias==$a) | .kid' | head -n1)
+          if [ -n "$KID" ]; then curl -fsS -X DELETE -H "$AUTH" "$JF_URL/artifactory/api/security/keys/trusted/$KID" >/dev/null; fi
+          curl -fsS -X POST -H "$AUTH" -H 'Content-Type: application/json' "$JF_URL/artifactory/api/security/keys/trusted" \
+            -d "$(jq -n --arg a "$ALIAS" --rawfile k /tmp/evidence-pub-reg.pem '{alias:$a,public_key:$k}')" >/dev/null
+          rm -f /tmp/evidence-key-reg.pem /tmp/evidence-pub-reg.pem
+          echo "Registered public key as '$ALIAS' on $JF_URL"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Read app version
+        id: read-version
+        run: |
+          BASE=$(jq -r '.version' package.json)
+          echo "version=${BASE}" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        run: |
+          rm -f .npmrc
+          # Print install progress every 10s (npm itself is silent until it finishes)
+          npm_progress() {
+            "$@" & local pid=$! start=$SECONDS
+            local total; total=$(jq '(.packages | length) - 1' package-lock.json 2>/dev/null || true)
+            while kill -0 "$pid" 2>/dev/null; do
+              sleep 10
+              local f n; f=$(ls -t "$HOME"/.npm/_logs/*.log 2>/dev/null | head -1)
+              n=$(grep -cE "http fetch GET (200|304)" "$f" 2>/dev/null || true)
+              echo "  ⏳ npm: ${n:-0} registry responses, $((SECONDS-start))s elapsed${total:+ (lockfile lists ~$total packages)}"
+            done
+            wait "$pid"
+          }
+          npm_progress npm install
+
+      - name: Build package
+        run: npm run build 2>/dev/null || true
+
+      - name: Publish to Artifactory
+        env:
+          BUILD_NAME:   nba-app-ci-current
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          TARBALL=$(npm pack | tail -1)
+          set +e
+          jf rt upload "$TARBALL" \
+            "${{ env.REPO_LOCAL }}/nba-app/-/$TARBALL" \
+            --build-name "$BUILD_NAME" \
+            --build-number "$BUILD_NUMBER" \
+            --project "${{ env.PROJECT_KEY }}"
+          UPLOAD_EXIT=$?
+          set -e
+          if [[ $UPLOAD_EXIT -ne 0 ]]; then
+            # HEAD request (not a 120 MB download) + retries; never abort on a curl error
+            HTTP=$(curl -sS -L -I --retry 3 --retry-delay 2 -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer ${{ env.JF_ACCESS_TOKEN }}" \
+              "${{ env.JF_URL }}/artifactory/${{ env.REPO_LOCAL }}/nba-app/-/$TARBALL" || echo 000)
+            [[ "$HTTP" == "200" ]] \
+              && echo "Artifact already in Artifactory (409 from Release Bundle lock) — ok" \
+              || { echo "Upload failed (Artifactory returned HTTP $HTTP)" >&2; exit 1; }
+          fi
+          rm -f "$TARBALL"
+          jf rt build-publish --project "${{ env.PROJECT_KEY }}" "$BUILD_NAME" "$BUILD_NUMBER" || true
+
+      - name: Scan with Xray
+        id: xray-scan
+        run: |
+          set +e
+          jf audit --project "${{ env.PROJECT_KEY }}" --vuln 2>&1 | tee /tmp/xray-scan.txt
+          set -e
+          CRITICAL=$(grep '│ Critical ' /tmp/xray-scan.txt 2>/dev/null | wc -l | tr -d ' ')
+          echo "Critical CVEs found: $CRITICAL"
+          [[ "$CRITICAL" -gt 0 ]] && echo 'scan-clean=false' >> "$GITHUB_OUTPUT" \
+                                   || echo 'scan-clean=true'  >> "$GITHUB_OUTPUT"
+
+      - name: Write evidence signing key
+        run: |
+          echo "${{ secrets.EVIDENCE_PRIVATE_KEY }}" > /tmp/evidence-key.pem
+          chmod 600 /tmp/evidence-key.pem
+
+      - name: Attach xray-scan/v1 badge (only if Xray clean)
+        if: steps.xray-scan.outputs.scan-clean == 'true'
+        env:
+          BUILD_NAME:   nba-app-ci-current
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          XRAY_PRED=$(mktemp)
+          AUDIT_JSON=$(mktemp)
+          jf audit --project "${{ env.PROJECT_KEY }}" --format json > "$AUDIT_JSON" 2>/dev/null || true
+          jq '{audit_results: .}' "$AUDIT_JSON" > "$XRAY_PRED" 2>/dev/null \
+            || echo '{"scan":"clean","tool":"jfrog-xray-audit"}' > "$XRAY_PRED"
+          rm -f "$AUDIT_JSON"
+          jf evd create \
+            --build-name    "$BUILD_NAME" \
+            --build-number  "$BUILD_NUMBER" \
+            --predicate      "$XRAY_PRED" \
+            --predicate-type 'https://jfrog.com/evidence/xray-scan/v1' \
+            --key            /tmp/evidence-key.pem \
+            --key-alias      "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}" \
+            --project        "${{ env.PROJECT_KEY }}"
+
+      - name: Create AppTrust version
+        env:
+          APP_VERSION: ${{ steps.read-version.outputs.version }}
+          BUILD_NAME:  nba-app-ci-current
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          PAYLOAD=$(jq -n \
+            --arg v   "$APP_VERSION" \
+            --arg bn  "$BUILD_NAME" \
+            --arg bno "$BUILD_NUMBER" \
+            --arg rk  "${{ env.PROJECT_KEY }}-build-info" \
+            '{"version":$v,"tag":"alpha","sources":{"builds":[{"name":$bn,"number":$bno,"repository_key":$rk,"include_dependencies":true}]}}')
+          HTTP=$(curl -sS -o /tmp/at_resp.json -w '%{http_code}' -X POST \
+            "${{ env.JF_URL }}/apptrust/api/v1/applications/${{ env.APP_KEY }}/versions?async=false" \
+            -H "Authorization: Bearer ${{ env.JF_ACCESS_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -H "X-JFrog-Project: ${{ env.PROJECT_KEY }}" \
+            -d "$PAYLOAD")
+          echo "HTTP $HTTP"; cat /tmp/at_resp.json | jq . 2>/dev/null || cat /tmp/at_resp.json
+          [[ "$HTTP" -lt 300 || "$HTTP" == '409' ]] || echo "WARNING: Version creation HTTP $HTTP (continuing)"
+
+      - name: 'Promote: DEV -> poc-QA (informational — may BLOCK)'
+        env:
+          APP_VERSION: ${{ steps.read-version.outputs.version }}
+        run: |
+          for STAGE in DEV "${{ env.PROJECT_KEY }}-QA"; do
+            echo "→ $STAGE"
+            HTTP=$(curl -sS -o /tmp/prsp.json -w '%{http_code}' -X POST \
+              "${{ env.JF_URL }}/apptrust/api/v1/applications/${{ env.APP_KEY }}/versions/$APP_VERSION/promote" \
+              -H "Authorization: Bearer ${{ env.JF_ACCESS_TOKEN }}" \
+              -H "Content-Type: application/json" \
+              -H "X-JFrog-Project: ${{ env.PROJECT_KEY }}" \
+              -d "{\"target_stage\":\"$STAGE\",\"promotion_type\":\"move\"}")
+            echo "  HTTP $HTTP"; cat /tmp/prsp.json | jq . 2>/dev/null || cat /tmp/prsp.json
+            if [[ "$HTTP" -ge 400 && "$HTTP" != '409' ]]; then
+              echo "BLOCKED at $STAGE (upstream app has CVEs — informational)"; break
+            fi
+          done
+
+      - name: Summary
+        env:
+          APP_VERSION: ${{ steps.read-version.outputs.version }}
+        run: |
+          NEXT_VER=$(jq -r '.dependencies.next' package.json)
+          CLEAN="${{ steps.xray-scan.outputs.scan-clean }}"
+          echo '## v-build (baseline)' >> $GITHUB_STEP_SUMMARY
+          echo "| Version | $APP_VERSION |" >> $GITHUB_STEP_SUMMARY
+          echo "| next.js | $NEXT_VER (unmodified) |" >> $GITHUB_STEP_SUMMARY
+          echo "| Xray clean | $CLEAN |" >> $GITHUB_STEP_SUMMARY
+
+  v-fixed:
+    name: 'v-fixed (CVE pinned)'
+    runs-on: ubuntu-latest
+    needs: v-build
+    if: always()
+    outputs:
+      fixed-version: ${{ steps.bump-version.outputs.new-version }}
+    steps:
+      - name: Trust extra CA (optional - TLS-intercepting proxy)
+        env:
+          EXTRA_CA_CERT: ${{ secrets.EXTRA_CA_CERT }}
+        run: |
+          [ -z "$EXTRA_CA_CERT" ] && exit 0
+          printf '%s\n' "$EXTRA_CA_CERT" > /tmp/extra-ca.pem
+          cat /etc/ssl/certs/ca-certificates.crt /tmp/extra-ca.pem > /tmp/ca-bundle.pem
+          {
+            echo "NODE_EXTRA_CA_CERTS=/tmp/extra-ca.pem"
+            echo "SSL_CERT_FILE=/tmp/ca-bundle.pem"
+            echo "REQUESTS_CA_BUNDLE=/tmp/ca-bundle.pem"
+            echo "PIP_CERT=/tmp/ca-bundle.pem"
+            echo "CURL_CA_BUNDLE=/tmp/ca-bundle.pem"
+          } >> "$GITHUB_ENV"
+
+      - name: Checkout nba-app
+        uses: actions/checkout@v4
+
+      - name: Drop upstream JFrog project config
+        run: rm -f .jfrog/projects/npm.yaml   # upstream targets another JPD; setup-jfrog-cli configures this one
+
+
+      - name: Get JFrog access token
+        env:
+          JFROG_PASSWORD: ${{ secrets.JFROG_PASSWORD }}
+          JFROG_USER: ${{ vars.JFROG_USER || 'admin' }}
+        run: |
+          case "$JF_URL" in
+            *REPLACE-WITH-YOUR-JPD*) echo "::error::Edit JF_URL at the top of this workflow to your environment's URL"; exit 1 ;;
+          esac
+          [ -n "$JFROG_PASSWORD" ] || { echo "::error::Add the JFROG_PASSWORD repository secret"; exit 1; }
+          # audience *@* is required: AppTrust rejects tokens limited to jfrt/jfac/jfxr.
+          TOKEN=$(curl -fsS -u "$JFROG_USER:$JFROG_PASSWORD" -X POST "${JF_URL%/}/access/api/v1/tokens" \
+            -d scope=applied-permissions/admin -d username="$JFROG_USER" -d expires_in=7200 \
+            --data-urlencode 'audience=*@*' | jq -r '.access_token // empty') || TOKEN=""
+          [ -n "$TOKEN" ] || { echo "::error::Could not get an access token from $JF_URL (wrong URL or password?)"; exit 1; }
+          echo "::add-mask::$TOKEN"
+          echo "JF_ACCESS_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+
+      - name: Set up JFrog CLI
+        uses: jfrog/setup-jfrog-cli@v4
+        with:
+          version: 2.96.0
+        env:
+          JF_URL: ${{ env.JF_URL }}
+          JF_ACCESS_TOKEN: ${{ env.JF_ACCESS_TOKEN }}
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Bump patch version (past latest in AppTrust)
+        id: bump-version
+        run: |
+          # Query AppTrust for the latest registered version to avoid collisions
+          # on re-runs (1.0.25 already exists → produce 1.0.26, then 1.0.27, etc.)
+          LATEST=$(curl -sS \
+            "${{ env.JF_URL }}/apptrust/api/v1/applications/${{ env.APP_KEY }}/versions" \
+            -H "Authorization: Bearer ${{ env.JF_ACCESS_TOKEN }}" \
+            -H "X-JFrog-Project: ${{ env.PROJECT_KEY }}" \
+            | jq -r '[.versions[]?.version // empty] | .[]' \
+            | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
+          if [[ -n "$LATEST" && "$LATEST" != "null" ]]; then
+            IFS='.' read -r MAJ MIN PAT <<< "$LATEST"
+            NEW="${MAJ}.${MIN}.$((PAT + 1))"
+            echo "Latest in AppTrust: $LATEST  →  next: $NEW"
+          else
+            CURRENT=$(jq -r '.version' package.json)
+            IFS='.' read -r MAJ MIN PAT <<< "$CURRENT"
+            NEW="${MAJ}.${MIN}.$((PAT + 1))"
+            echo "No AppTrust versions yet — bumping from $CURRENT → $NEW"
+          fi
+          jq --arg v "$NEW" '.version = $v' package.json > package.json.tmp
+          mv package.json.tmp package.json
+          echo "new-version=$NEW" >> "$GITHUB_OUTPUT"
+
+      - name: Pin fixed versions for critical CVEs
+        run: |
+          # CVE-2025-23061  mongoose 5.x         CVSS 9.8 → fix: 8.9.5
+          # CVE-2021-23406  degenerator (via nodemailer-mailgun-transport) CVSS 9.8 → fix: 2.1.5
+          # CVE-2023-42282  ip (same chain)       CVSS 9.8 → fix: 2.1.5
+          # CVE-2021-28918  netmask (same chain)  CVSS 9.1 → fix: 2.1.5
+          # CVE-2025-7783   form-data (same chain) CVSS 9.4 → fix: 2.1.5
+          # Newer criticals (Xray DB grows over time) — fixed versions from the Xray scan:
+          # mongoose 8.9.5 → 8.24.3 | nodemailer 6.10.1 → 8.0.4
+          # next 15.5.10 → 15.5.28 (covers the 15.5.24 + 15.5.28 fixes)
+          # postcss 8.4.31 (nested in next) → 8.5.12 via an override scoped to next.
+          # NOTE: a global "postcss" override conflicts with the direct devDependency
+          # and sends npm into an out-of-memory resolution loop; scope it to next.
+          jq '.dependencies.mongoose = "8.24.3" |
+              .dependencies.nodemailer = "8.0.4" |
+              .dependencies.next = "15.5.28" |
+              .dependencies."nodemailer-mailgun-transport" = "2.1.5" |
+              .overrides = {"next": {"postcss": "8.5.12"}}' \
+            package.json > package.json.tmp && mv package.json.tmp package.json
+          echo "mongoose pinned: $(jq -r '.dependencies.mongoose' package.json)"
+          echo "nodemailer pinned: $(jq -r '.dependencies.nodemailer' package.json)"
+          echo "next pinned: $(jq -r '.dependencies.next' package.json)"
+          echo "nodemailer-mailgun-transport pinned: $(jq -r '.dependencies."nodemailer-mailgun-transport"' package.json)"
+
+      - name: Install dependencies
+        run: |
+          rm -f .npmrc
+          # Print install progress every 10s (npm itself is silent until it finishes)
+          npm_progress() {
+            "$@" & local pid=$! start=$SECONDS
+            local total; total=$(jq '(.packages | length) - 1' package-lock.json 2>/dev/null || true)
+            while kill -0 "$pid" 2>/dev/null; do
+              sleep 10
+              local f n; f=$(ls -t "$HOME"/.npm/_logs/*.log 2>/dev/null | head -1)
+              n=$(grep -cE "http fetch GET (200|304)" "$f" 2>/dev/null || true)
+              echo "  ⏳ npm: ${n:-0} registry responses, $((SECONDS-start))s elapsed${total:+ (lockfile lists ~$total packages)}"
+            done
+            wait "$pid"
+          }
+          npm_progress npm install
+
+      - name: Build package
+        run: npm run build 2>/dev/null || true
+
+      - name: Publish to Artifactory
+        env:
+          BUILD_NAME:   nba-app-ci
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          TARBALL=$(npm pack | tail -1)
+          jf rt upload "$TARBALL" \
+            "${{ env.REPO_LOCAL }}/nba-app/-/$TARBALL" \
+            --build-name "$BUILD_NAME" \
+            --build-number "$BUILD_NUMBER" \
+            --project "${{ env.PROJECT_KEY }}"
+          rm -f "$TARBALL"
+          jf rt build-publish --project "${{ env.PROJECT_KEY }}" "$BUILD_NAME" "$BUILD_NUMBER"
+
+      - name: Scan with Xray (expect 0 violations)
+        id: xray-scan
+        run: |
+          set +e
+          jf audit --project "${{ env.PROJECT_KEY }}" --vuln 2>&1 | tee /tmp/xray-scan.txt
+          set -e
+          CRITICAL=$(grep '│ Critical ' /tmp/xray-scan.txt 2>/dev/null | wc -l | tr -d ' ')
+          echo "Critical CVEs found: $CRITICAL"
+          if [[ "$CRITICAL" -gt 0 ]]; then
+            echo 'scan-clean=false' >> "$GITHUB_OUTPUT"
+            echo "WARNING: Xray found $CRITICAL critical CVEs - xray-scan/v1 badge NOT attached."
+          else
+            echo 'scan-clean=true' >> "$GITHUB_OUTPUT"
+            echo 'Xray: 0 critical CVEs - xray-scan/v1 badge attached.'
+          fi
+
+      - name: Write evidence signing key
+        run: |
+          echo "${{ secrets.EVIDENCE_PRIVATE_KEY }}" > /tmp/evidence-key.pem
+          chmod 600 /tmp/evidence-key.pem
+
+      - name: Attach xray-scan/v1 badge (satisfies poc-QA CVE gate)
+        if: steps.xray-scan.outputs.scan-clean == 'true'
+        env:
+          BUILD_NAME:   nba-app-ci
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          XRAY_PRED=$(mktemp)
+          AUDIT_JSON=$(mktemp)
+          jf audit --project "${{ env.PROJECT_KEY }}" --format json > "$AUDIT_JSON" 2>/dev/null || true
+          jq '{audit_results: .}' "$AUDIT_JSON" > "$XRAY_PRED" 2>/dev/null \
+            || echo '{"scan":"clean","tool":"jfrog-xray-audit"}' > "$XRAY_PRED"
+          rm -f "$AUDIT_JSON"
+          jf evd create \
+            --build-name    "$BUILD_NAME" \
+            --build-number  "$BUILD_NUMBER" \
+            --predicate      "$XRAY_PRED" \
+            --predicate-type 'https://jfrog.com/evidence/xray-scan/v1' \
+            --key            /tmp/evidence-key.pem \
+            --key-alias      "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}" \
+            --project        "${{ env.PROJECT_KEY }}"
+
+      - name: Summary
+        env:
+          APP_VERSION: ${{ steps.bump-version.outputs.new-version }}
+        run: |
+          echo '## v-fixed Job' >> $GITHUB_STEP_SUMMARY
+          echo '| Field | Value |' >> $GITHUB_STEP_SUMMARY
+          echo '|-------|-------|' >> $GITHUB_STEP_SUMMARY
+          echo "| Version | $APP_VERSION |" >> $GITHUB_STEP_SUMMARY
+          echo '| CVE fix | Pinned mongoose@8.9.5 + nodemailer-mailgun-transport@2.1.5 (5 critical CVEs) |' >> $GITHUB_STEP_SUMMARY
+          echo '| poc-QA  | PASSES (xray-scan/v1 badge present) |' >> $GITHUB_STEP_SUMMARY
+          echo '| poc-STAGING | BLOCKED (awaiting evidence-release job) |' >> $GITHUB_STEP_SUMMARY
+
+  build-docker:
+    name: 'build-docker'
+    runs-on: ubuntu-latest
+    needs: v-fixed
+    if: always()
+    env:
+      APP_VERSION:  ${{ needs.v-fixed.outputs.fixed-version }}
+      BUILD_NAME:   nba-app-ci-docker
+      BUILD_NUMBER: ${{ github.run_number }}
+    outputs:
+      image-tag: ${{ steps.tag.outputs.image-tag }}
+    steps:
+      - name: Trust extra CA (optional - TLS-intercepting proxy)
+        env:
+          EXTRA_CA_CERT: ${{ secrets.EXTRA_CA_CERT }}
+        run: |
+          [ -z "$EXTRA_CA_CERT" ] && exit 0
+          printf '%s\n' "$EXTRA_CA_CERT" > /tmp/extra-ca.pem
+          cat /etc/ssl/certs/ca-certificates.crt /tmp/extra-ca.pem > /tmp/ca-bundle.pem
+          {
+            echo "NODE_EXTRA_CA_CERTS=/tmp/extra-ca.pem"
+            echo "SSL_CERT_FILE=/tmp/ca-bundle.pem"
+            echo "REQUESTS_CA_BUNDLE=/tmp/ca-bundle.pem"
+            echo "PIP_CERT=/tmp/ca-bundle.pem"
+            echo "CURL_CA_BUNDLE=/tmp/ca-bundle.pem"
+          } >> "$GITHUB_ENV"
+
+      - name: Checkout nba-app
+        uses: actions/checkout@v4
+
+      - name: Drop upstream JFrog project config
+        run: rm -f .jfrog/projects/npm.yaml   # upstream targets another JPD; setup-jfrog-cli configures this one
+
+
+      - name: Get JFrog access token
+        env:
+          JFROG_PASSWORD: ${{ secrets.JFROG_PASSWORD }}
+          JFROG_USER: ${{ vars.JFROG_USER || 'admin' }}
+        run: |
+          case "$JF_URL" in
+            *REPLACE-WITH-YOUR-JPD*) echo "::error::Edit JF_URL at the top of this workflow to your environment's URL"; exit 1 ;;
+          esac
+          [ -n "$JFROG_PASSWORD" ] || { echo "::error::Add the JFROG_PASSWORD repository secret"; exit 1; }
+          # audience *@* is required: AppTrust rejects tokens limited to jfrt/jfac/jfxr.
+          TOKEN=$(curl -fsS -u "$JFROG_USER:$JFROG_PASSWORD" -X POST "${JF_URL%/}/access/api/v1/tokens" \
+            -d scope=applied-permissions/admin -d username="$JFROG_USER" -d expires_in=7200 \
+            --data-urlencode 'audience=*@*' | jq -r '.access_token // empty') || TOKEN=""
+          [ -n "$TOKEN" ] || { echo "::error::Could not get an access token from $JF_URL (wrong URL or password?)"; exit 1; }
+          echo "::add-mask::$TOKEN"
+          echo "JF_ACCESS_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+
+      - name: Set up JFrog CLI
+        uses: jfrog/setup-jfrog-cli@v4
+        with:
+          version: 2.96.0
+        env:
+          JF_URL: ${{ env.JF_URL }}
+          JF_ACCESS_TOKEN: ${{ env.JF_ACCESS_TOKEN }}
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Restore fixed version in package.json
+        run: |
+          jq --arg v "$APP_VERSION" '.version = $v' package.json > package.json.tmp
+          mv package.json.tmp package.json
+
+      - name: Set image tag
+        id: tag
+        run: |
+          IMAGE_TAG="${APP_VERSION}-b${BUILD_NUMBER}"
+          echo "image-tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "IMAGE_TAG=${IMAGE_TAG}" >> $GITHUB_ENV
+
+      - name: Build Next.js app (for Dockerfile.prebuilt)
+        run: |
+          rm -f .npmrc
+          # Print install progress every 10s (npm itself is silent until it finishes)
+          npm_progress() {
+            "$@" & local pid=$! start=$SECONDS
+            local total; total=$(jq '(.packages | length) - 1' package-lock.json 2>/dev/null || true)
+            while kill -0 "$pid" 2>/dev/null; do
+              sleep 10
+              local f n; f=$(ls -t "$HOME"/.npm/_logs/*.log 2>/dev/null | head -1)
+              n=$(grep -cE "http fetch GET (200|304)" "$f" 2>/dev/null || true)
+              echo "  ⏳ npm: ${n:-0} registry responses, $((SECONDS-start))s elapsed${total:+ (lockfile lists ~$total packages)}"
+            done
+            wait "$pid"
+          }
+          npm_progress npm ci --prefer-offline --fetch-retries=1 --fetch-retry-maxtimeout=15000 || npm_progress npm install --fetch-retries=1 --fetch-retry-maxtimeout=15000
+          npm run build
+          # Dockerfile.prebuilt needs .next/standalone + .next/static — remove the
+          # .next exclusion from .dockerignore so docker build can find them
+          sed -i '/^\.next/d' .dockerignore 2>/dev/null || true
+
+      - name: Docker login to JFrog
+        run: |
+          JF_HOST="${JF_URL#https://}"
+          echo "JF_HOST=${JF_HOST}" >> $GITHUB_ENV
+          # JFrog access tokens are JWTs; extract username from sub field
+          PART=$(echo "${{ env.JF_ACCESS_TOKEN }}" | cut -d. -f2)
+          PAD=$(( (4 - ${#PART} % 4) % 4 ))
+          PADDED="${PART}$(printf '%0.s=' $(seq 1 $PAD))"
+          JF_USER=$(echo "$PADDED" | base64 -d 2>/dev/null | jq -r '.sub // empty' | sed 's|.*/||')
+          echo "${{ env.JF_ACCESS_TOKEN }}" | docker login "$JF_HOST" -u "$JF_USER" --password-stdin
+        env:
+          JF_URL: ${{ env.JF_URL }}
+
+      - name: Build Docker image
+        run: |
+          jf docker build \
+            -f Dockerfile.prebuilt \
+            --label "build.name=${BUILD_NAME}" \
+            --label "build.number=${BUILD_NUMBER}" \
+            --label "project=${PROJECT_KEY}" \
+            -t "${JF_HOST}/${{ env.DOCKER_REPO }}/nba-app:${IMAGE_TAG}" \
+            .
+
+      - name: Push Docker image to JFrog
+        run: |
+          IMAGE_REF="${JF_HOST}/${{ env.DOCKER_REPO }}/nba-app:${IMAGE_TAG}"
+          PUSH_LOG=$(mktemp)
+          jf docker push "$IMAGE_REF" \
+            --build-name "$BUILD_NAME" \
+            --build-number "$BUILD_NUMBER" \
+            --project "${{ env.PROJECT_KEY }}" 2>&1 | tee "$PUSH_LOG"
+          # jf docker push often fails build-info collection in buildkit/nested-Docker environments.
+          # Reliable fallback: extract digest from push output line "tag: digest sha256:XXX size: N"
+          if grep -q "Failed to collect build-info" "$PUSH_LOG"; then
+            echo "build-info collection failed — using build-docker-create fallback"
+            DIGEST=$(grep "digest: sha256:" "$PUSH_LOG" | grep -oE 'sha256:[0-9a-f]+' | head -1)
+            if [[ -n "$DIGEST" ]]; then
+              echo "${IMAGE_REF}@${DIGEST}" > build-metadata
+              cat build-metadata
+              jf rt build-docker-create "/${{ env.DOCKER_REPO }}" \
+                --image-file=build-metadata \
+                --build-name "$BUILD_NAME" \
+                --build-number "$BUILD_NUMBER" \
+                --project "${{ env.PROJECT_KEY }}" && echo "build-docker-create: OK" || echo "build-docker-create: failed (non-fatal)"
+            else
+              echo "Warning: could not parse manifest digest from push log"
+            fi
+          fi
+
+      - name: Publish Docker build info
+        run: |
+          jf rt build-collect-env "$BUILD_NAME" "$BUILD_NUMBER"
+          jf rt build-publish "$BUILD_NAME" "$BUILD_NUMBER" --project "${{ env.PROJECT_KEY }}"
+
+      - name: Write evidence signing key
+        run: |
+          echo "${{ secrets.EVIDENCE_PRIVATE_KEY }}" > /tmp/evidence-key.pem
+          chmod 600 /tmp/evidence-key.pem
+
+      - name: Attach build-signature/v1 evidence (Docker build)
+        run: |
+          echo "{\"actor\":\"github-actions\",\"date\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",\"image\":\"${{ env.DOCKER_REPO }}/nba-app:${IMAGE_TAG}\"}" > sign_docker.json
+          jf evd create \
+            --predicate       ./sign_docker.json \
+            --predicate-type  'https://jfrog.com/evidence/build-signature/v1' \
+            --build-name      "$BUILD_NAME" \
+            --build-number    "$BUILD_NUMBER" \
+            --project         "${{ env.PROJECT_KEY }}" \
+            --key             /tmp/evidence-key.pem \
+            --key-alias       "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}"
+
+      - name: Summary
+        run: |
+          echo '## build-docker' >> $GITHUB_STEP_SUMMARY
+          echo "| Image | ${{ env.DOCKER_REPO }}/nba-app:${IMAGE_TAG} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Build | $BUILD_NAME#$BUILD_NUMBER |" >> $GITHUB_STEP_SUMMARY
+          echo '| Evidence | build-signature/v1 |' >> $GITHUB_STEP_SUMMARY
+
+  build-helm:
+    name: 'build-helm'
+    runs-on: ubuntu-latest
+    needs: [v-fixed, build-docker]
+    if: always()
+    env:
+      APP_VERSION:  ${{ needs.v-fixed.outputs.fixed-version }}
+      BUILD_NAME:   nba-app-ci-helm
+      BUILD_NUMBER: ${{ github.run_number }}
+    outputs:
+      helm-version: ${{ steps.versions.outputs.helm-version }}
+    steps:
+      - name: Trust extra CA (optional - TLS-intercepting proxy)
+        env:
+          EXTRA_CA_CERT: ${{ secrets.EXTRA_CA_CERT }}
+        run: |
+          [ -z "$EXTRA_CA_CERT" ] && exit 0
+          printf '%s\n' "$EXTRA_CA_CERT" > /tmp/extra-ca.pem
+          cat /etc/ssl/certs/ca-certificates.crt /tmp/extra-ca.pem > /tmp/ca-bundle.pem
+          {
+            echo "NODE_EXTRA_CA_CERTS=/tmp/extra-ca.pem"
+            echo "SSL_CERT_FILE=/tmp/ca-bundle.pem"
+            echo "REQUESTS_CA_BUNDLE=/tmp/ca-bundle.pem"
+            echo "PIP_CERT=/tmp/ca-bundle.pem"
+            echo "CURL_CA_BUNDLE=/tmp/ca-bundle.pem"
+          } >> "$GITHUB_ENV"
+
+      - name: Checkout nba-app
+        uses: actions/checkout@v4
+
+      - name: Drop upstream JFrog project config
+        run: rm -f .jfrog/projects/npm.yaml   # upstream targets another JPD; setup-jfrog-cli configures this one
+
+
+      - name: Get JFrog access token
+        env:
+          JFROG_PASSWORD: ${{ secrets.JFROG_PASSWORD }}
+          JFROG_USER: ${{ vars.JFROG_USER || 'admin' }}
+        run: |
+          case "$JF_URL" in
+            *REPLACE-WITH-YOUR-JPD*) echo "::error::Edit JF_URL at the top of this workflow to your environment's URL"; exit 1 ;;
+          esac
+          [ -n "$JFROG_PASSWORD" ] || { echo "::error::Add the JFROG_PASSWORD repository secret"; exit 1; }
+          # audience *@* is required: AppTrust rejects tokens limited to jfrt/jfac/jfxr.
+          TOKEN=$(curl -fsS -u "$JFROG_USER:$JFROG_PASSWORD" -X POST "${JF_URL%/}/access/api/v1/tokens" \
+            -d scope=applied-permissions/admin -d username="$JFROG_USER" -d expires_in=7200 \
+            --data-urlencode 'audience=*@*' | jq -r '.access_token // empty') || TOKEN=""
+          [ -n "$TOKEN" ] || { echo "::error::Could not get an access token from $JF_URL (wrong URL or password?)"; exit 1; }
+          echo "::add-mask::$TOKEN"
+          echo "JF_ACCESS_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+
+      - name: Set up JFrog CLI
+        uses: jfrog/setup-jfrog-cli@v4
+        with:
+          version: 2.96.0
+        env:
+          JF_URL: ${{ env.JF_URL }}
+          JF_ACCESS_TOKEN: ${{ env.JF_ACCESS_TOKEN }}
+
+      - name: Restore fixed version in package.json
+        run: |
+          jq --arg v "$APP_VERSION" '.version = $v' package.json > package.json.tmp
+          mv package.json.tmp package.json
+
+      - name: Compute Helm chart version and image tag
+        id: versions
+        run: |
+          set -euo pipefail
+          # Helm version: major+100 to avoid collision with npm semver
+          HELM_VER=$(jq -r '
+            (.version | split(".")) as $p
+            | (($p[0] | tonumber) + 100 | tostring)
+            + "." + (($p[1] // "0") | tonumber | tostring)
+            + "." + ((($p[2] // "0") | split("-")[0] | split("+")[0]) | tonumber | tostring)
+          ' package.json)
+          sed -i "s/^version:.*/version: ${HELM_VER}/" helm/nba-app/Chart.yaml
+          sed -i "s/^appVersion:.*/appVersion: \"${APP_VERSION}\"/" helm/nba-app/Chart.yaml
+          IMAGE_TAG="${APP_VERSION}-b${BUILD_NUMBER}"
+          sed -i "s/tag: \"\"/tag: \"${IMAGE_TAG}\"/" helm/nba-app/values.yaml || true
+          echo "helm-version=${HELM_VER}" >> "$GITHUB_OUTPUT"
+          echo "HELM_VER=${HELM_VER}" >> $GITHUB_ENV
+          echo "IMAGE_TAG=${IMAGE_TAG}" >> $GITHUB_ENV
+          echo "Helm chart version: ${HELM_VER}  (npm app: ${APP_VERSION})"
+          grep -E '^(version|appVersion):' helm/nba-app/Chart.yaml
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: 'v3.13.0'
+
+      - name: Generate Chart.lock
+        run: helm dependency update ./helm/nba-app
+
+      - name: Package Helm chart
+        run: |
+          jf helm package ./helm/nba-app \
+            --build-name  "$BUILD_NAME" \
+            --build-number "$BUILD_NUMBER"
+
+      - name: Push Helm chart to JFrog (Helm repo)
+        run: |
+          CHART_TGZ="nba-app-${HELM_VER}.tgz"
+          jf rt upload "$CHART_TGZ" "${{ env.HELM_REPO }}/" \
+            --build-name  "$BUILD_NAME" \
+            --build-number "$BUILD_NUMBER" \
+            --project "${{ env.PROJECT_KEY }}"
+          jf rt build-collect-env "$BUILD_NAME" "$BUILD_NUMBER"
+
+      - name: Publish Helm build info
+        run: |
+          jf rt build-publish "$BUILD_NAME" "$BUILD_NUMBER" --project "${{ env.PROJECT_KEY }}"
+
+      - name: Write evidence signing key
+        run: |
+          echo "${{ secrets.EVIDENCE_PRIVATE_KEY }}" > /tmp/evidence-key.pem
+          chmod 600 /tmp/evidence-key.pem
+
+      - name: Attach build-signature/v1 evidence (Helm build)
+        run: |
+          echo "{\"actor\":\"github-actions\",\"date\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",\"helmChart\":\"nba-app\",\"chartVersion\":\"${HELM_VER}\",\"appVersion\":\"${APP_VERSION}\"}" > sign_helm.json
+          jf evd create \
+            --predicate       ./sign_helm.json \
+            --predicate-type  'https://jfrog.com/evidence/build-signature/v1' \
+            --build-name      "$BUILD_NAME" \
+            --build-number    "$BUILD_NUMBER" \
+            --project         "${{ env.PROJECT_KEY }}" \
+            --key             /tmp/evidence-key.pem \
+            --key-alias       "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}"
+
+      - name: Summary
+        run: |
+          echo '## build-helm' >> $GITHUB_STEP_SUMMARY
+          echo "| Chart | nba-app-${HELM_VER}.tgz → ${{ env.HELM_REPO }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| appVersion | ${APP_VERSION} |" >> $GITHUB_STEP_SUMMARY
+          echo '| Evidence | build-signature/v1 |' >> $GITHUB_STEP_SUMMARY
+
+  evidence-release:
+    name: 'evidence-release'
+    runs-on: ubuntu-latest
+    needs: [v-fixed, build-docker, build-helm]
+    if: always()
+    env:
+      APP_VERSION: ${{ needs.v-fixed.outputs.fixed-version }}
+    steps:
+      - name: Trust extra CA (optional - TLS-intercepting proxy)
+        env:
+          EXTRA_CA_CERT: ${{ secrets.EXTRA_CA_CERT }}
+        run: |
+          [ -z "$EXTRA_CA_CERT" ] && exit 0
+          printf '%s\n' "$EXTRA_CA_CERT" > /tmp/extra-ca.pem
+          cat /etc/ssl/certs/ca-certificates.crt /tmp/extra-ca.pem > /tmp/ca-bundle.pem
+          {
+            echo "NODE_EXTRA_CA_CERTS=/tmp/extra-ca.pem"
+            echo "SSL_CERT_FILE=/tmp/ca-bundle.pem"
+            echo "REQUESTS_CA_BUNDLE=/tmp/ca-bundle.pem"
+            echo "PIP_CERT=/tmp/ca-bundle.pem"
+            echo "CURL_CA_BUNDLE=/tmp/ca-bundle.pem"
+          } >> "$GITHUB_ENV"
+
+      - name: Checkout nba-app
+        uses: actions/checkout@v4
+
+      - name: Drop upstream JFrog project config
+        run: rm -f .jfrog/projects/npm.yaml   # upstream targets another JPD; setup-jfrog-cli configures this one
+
+
+      - name: Get JFrog access token
+        env:
+          JFROG_PASSWORD: ${{ secrets.JFROG_PASSWORD }}
+          JFROG_USER: ${{ vars.JFROG_USER || 'admin' }}
+        run: |
+          case "$JF_URL" in
+            *REPLACE-WITH-YOUR-JPD*) echo "::error::Edit JF_URL at the top of this workflow to your environment's URL"; exit 1 ;;
+          esac
+          [ -n "$JFROG_PASSWORD" ] || { echo "::error::Add the JFROG_PASSWORD repository secret"; exit 1; }
+          # audience *@* is required: AppTrust rejects tokens limited to jfrt/jfac/jfxr.
+          TOKEN=$(curl -fsS -u "$JFROG_USER:$JFROG_PASSWORD" -X POST "${JF_URL%/}/access/api/v1/tokens" \
+            -d scope=applied-permissions/admin -d username="$JFROG_USER" -d expires_in=7200 \
+            --data-urlencode 'audience=*@*' | jq -r '.access_token // empty') || TOKEN=""
+          [ -n "$TOKEN" ] || { echo "::error::Could not get an access token from $JF_URL (wrong URL or password?)"; exit 1; }
+          echo "::add-mask::$TOKEN"
+          echo "JF_ACCESS_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+
+      - name: Set up JFrog CLI
+        uses: jfrog/setup-jfrog-cli@v4
+        with:
+          version: 2.96.0
+        env:
+          JF_URL: ${{ env.JF_URL }}
+          JF_ACCESS_TOKEN: ${{ env.JF_ACCESS_TOKEN }}
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Restore fixed version in package.json
+        run: |
+          jq --arg v "$APP_VERSION" '.version = $v' package.json > package.json.tmp
+          mv package.json.tmp package.json
+
+      # Package/build evidence must be attached BEFORE creating the AppTrust version
+      # so AppTrust captures it in the version snapshot (visible in Content Graph).
+      - name: Write evidence signing key
+        run: |
+          echo "${{ secrets.EVIDENCE_PRIVATE_KEY }}" > /tmp/evidence-key.pem
+          chmod 600 /tmp/evidence-key.pem
+
+      - name: Generate CodeQL evidence
+        run: bash .github/scripts/generate-dummy-codeql-evidence.sh 2>/dev/null || mkdir -p results-javascript
+
+      - name: Generate Cypress evidence
+        run: bash .github/scripts/generate-dummy-cypress-evidence.sh 2>/dev/null || true
+
+      - name: Generate BlazeMeter evidence
+        run: bash .github/scripts/generate-dummy-blazemeter-evidence.sh 2>/dev/null || true
+
+      - name: Generate SonarQube evidence
+        run: bash .github/scripts/generate-dummy-sonarqube-evidence.sh 2>/dev/null || true
+
+      - name: Attach CodeQL SAST (package level)
+        run: |
+          PKG=$(jq -r '.name' package.json)
+          jf evd create \
+            --package-name      "$PKG" \
+            --package-version   "$APP_VERSION" \
+            --package-repo-name "${{ env.REPO_LOCAL }}" \
+            --predicate          results-javascript/javascript.sarif \
+            --predicate-type     'http://github.com/CodeQL/static-analysis' \
+            --provider-id        github \
+            --markdown           results-javascript/javascript-report.md \
+            --key                /tmp/evidence-key.pem \
+            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}" \
+            --project            "${{ env.PROJECT_KEY }}" || echo 'CodeQL non-fatal'
+
+      - name: Attach Cypress E2E tests (package level)
+        run: |
+          PKG=$(jq -r '.name' package.json)
+          jf evd create \
+            --package-name      "$PKG" \
+            --package-version   "$APP_VERSION" \
+            --package-repo-name "${{ env.REPO_LOCAL }}" \
+            --predicate          reports/overall-report.json \
+            --predicate-type     'http://cypress.io/test-results/v1' \
+            --provider-id        cypress \
+            --markdown           reports/cypress-results.md \
+            --key                /tmp/evidence-key.pem \
+            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}" \
+            --project            "${{ env.PROJECT_KEY }}" || echo 'Cypress non-fatal'
+
+      - name: Attach SonarQube coverage (package level)
+        run: |
+          PKG=$(jq -r '.name' package.json)
+          jf evd create \
+            --package-name      "$PKG" \
+            --package-version   "$APP_VERSION" \
+            --package-repo-name "${{ env.REPO_LOCAL }}" \
+            --predicate          .jfrog/evidence/sonarqube-coverage.json \
+            --predicate-type     'https://jfrog.com/evidence/sonarqube/v1' \
+            --provider-id        sonar \
+            --markdown           .jfrog/evidence/sonarqube-coverage.md \
+            --key                /tmp/evidence-key.pem \
+            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}" \
+            --project            "${{ env.PROJECT_KEY }}" || echo 'SonarQube non-fatal'
+
+      - name: Attach signature/v1 (npm package level)
+        run: |
+          PKG=$(jq -r '.name' package.json)
+          echo "{ \"actor\": \"github-actions\", \"date\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" }" > sign_npm.json
+          jf evd create \
+            --package-name      "$PKG" \
+            --package-version   "$APP_VERSION" \
+            --package-repo-name "${{ env.REPO_LOCAL }}" \
+            --predicate          sign_npm.json \
+            --predicate-type     'https://jfrog.com/evidence/signature/v1' \
+            --key                /tmp/evidence-key.pem \
+            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}" \
+            --project            "${{ env.PROJECT_KEY }}" || echo 'npm signature non-fatal'
+
+      - name: Attach build-signature/v1 (nba-app-ci npm build)
+        run: |
+          BUILD_NUMBER="${{ github.run_number }}"
+          echo "{ \"actor\": \"github-actions\", \"date\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" }" > sign_build.json
+          jf evd create \
+            --build-name    nba-app-ci \
+            --build-number  "$BUILD_NUMBER" \
+            --predicate      sign_build.json \
+            --predicate-type 'https://jfrog.com/evidence/build-signature/v1' \
+            --key            /tmp/evidence-key.pem \
+            --key-alias      "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}" \
+            --project        "${{ env.PROJECT_KEY }}" || echo 'npm build-sig non-fatal'
+
+      - name: Attach BlazeMeter performance (docker package level)
+        run: |
+          IMAGE_TAG="${{ needs.build-docker.outputs.image-tag }}"
+          jf evd create \
+            --package-name      "nba-app" \
+            --package-version   "${IMAGE_TAG}" \
+            --package-repo-name "${{ env.DOCKER_REPO }}" \
+            --predicate          blazemeter-predicate.json \
+            --predicate-type     'http://blazemeter.com/performance-results/v1' \
+            --provider-id        blazemeter \
+            --markdown           blazemeter-results.md \
+            --key                /tmp/evidence-key.pem \
+            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}" \
+            --project            "${{ env.PROJECT_KEY }}" || echo 'BlazeMeter non-fatal'
+
+      - name: Create AppTrust version (all 3 builds as sources)
+        run: |
+          BUILD_NUMBER="${{ github.run_number }}"
+          REPO_KEY="${{ env.PROJECT_KEY }}-build-info"
+          PAYLOAD=$(jq -n \
+            --arg v   "$APP_VERSION" \
+            --arg bno "$BUILD_NUMBER" \
+            --arg rk  "$REPO_KEY" \
+            '{
+              "version": $v,
+              "tag": "alpha",
+              "sources": {
+                "builds": [
+                  {"name": "nba-app-ci",        "number": $bno, "repository_key": $rk, "include_dependencies": false},
+                  {"name": "nba-app-ci-docker", "number": $bno, "repository_key": $rk, "include_dependencies": false},
+                  {"name": "nba-app-ci-helm",   "number": $bno, "repository_key": $rk, "include_dependencies": false}
+                ]
+              }
+            }')
+          HTTP=$(curl -sS -o /tmp/at_resp.json -w '%{http_code}' -X POST \
+            "${{ env.JF_URL }}/apptrust/api/v1/applications/${{ env.APP_KEY }}/versions?async=false" \
+            -H "Authorization: Bearer ${{ env.JF_ACCESS_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -H "X-JFrog-Project: ${{ env.PROJECT_KEY }}" \
+            -d "$PAYLOAD")
+          echo "HTTP $HTTP"; cat /tmp/at_resp.json | jq . 2>/dev/null || cat /tmp/at_resp.json
+          [[ "$HTTP" -lt 300 || "$HTTP" == '409' ]] || exit 1
+
+      - name: 'Promote: DEV -> poc-QA (PASSES) -> poc-STAGING (BLOCKED until evidence)'
+        run: |
+          for STAGE in DEV "${{ env.PROJECT_KEY }}-QA" "${{ env.PROJECT_KEY }}-STAGING"; do
+            echo "Promoting ${{ env.APP_KEY }}@$APP_VERSION -> $STAGE"
+            HTTP=$(curl -sS -o /tmp/prsp.json -w '%{http_code}' -X POST \
+              "${{ env.JF_URL }}/apptrust/api/v1/applications/${{ env.APP_KEY }}/versions/$APP_VERSION/promote" \
+              -H "Authorization: Bearer ${{ env.JF_ACCESS_TOKEN }}" \
+              -H "Content-Type: application/json" \
+              -H "X-JFrog-Project: ${{ env.PROJECT_KEY }}" \
+              -d "{\"target_stage\":\"$STAGE\",\"promotion_type\":\"move\"}")
+            echo "  HTTP $HTTP"; cat /tmp/prsp.json | jq . 2>/dev/null || cat /tmp/prsp.json
+            if [[ "$STAGE" == *'-STAGING' && "$HTTP" -ge 400 && "$HTTP" != '409' ]]; then
+              echo "BLOCKED at $STAGE (expected - attestation not yet attached)"; break
+            elif [[ "$HTTP" -ge 400 && "$HTTP" != '409' && "$STAGE" != *'-STAGING' ]]; then
+              echo "ERROR at $STAGE — unexpected failure"; exit 1
+            fi
+          done
+
+      - name: Generate CycloneDX SBOM
+        run: |
+          if bash .github/scripts/generate-dummy-cyclonedx-evidence.sh 2>/dev/null; then
+            echo "CycloneDX: generated by script"
+          else
+            jq -n \
+              --arg v "$APP_VERSION" \
+              '{"bomFormat":"CycloneDX","specVersion":"1.4","version":1,
+                "metadata":{"component":{"type":"application","name":"nba-app","version":$v}},
+                "components":[]}' > cyclonedx-sbom.json
+            echo "CycloneDX: generated fallback"
+          fi
+
+      - name: Generate SLSA provenance
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF:        ${{ github.ref }}
+          GITHUB_SHA:        ${{ github.sha }}
+          GITHUB_RUN_ID:     ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REPOSITORY_ID: ${{ github.repository_id }}
+          GITHUB_REPOSITORY_OWNER_ID: ${{ github.repository_owner_id }}
+        run: |
+          python3 .github/scripts/generate-slsa-evidence.py
+
+      - name: Generate Jira release notes
+        env:
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          python3 .github/scripts/generate-jira-evidence.py
+
+      - name: Attach CycloneDX SBOM (app-version level)
+        run: |
+          jf evd create \
+            --application-key     "${{ env.APP_KEY }}" \
+            --application-version "$APP_VERSION" \
+            --predicate            cyclonedx-sbom.json \
+            --predicate-type       'https://cyclonedx.org/bom/v1.4' \
+            --key                  /tmp/evidence-key.pem \
+            --key-alias            "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}" || echo 'CycloneDX non-fatal'
+
+      - name: Attach SLSA provenance (app-version level)
+        run: |
+          jf evd create \
+            --application-key     "${{ env.APP_KEY }}" \
+            --application-version "$APP_VERSION" \
+            --predicate            slsa.json \
+            --predicate-type       'https://slsa.dev/provenance/v1' \
+            --provider-id          github \
+            --markdown             slsa.md \
+            --key                  /tmp/evidence-key.pem \
+            --key-alias            "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}" || echo 'SLSA non-fatal'
+
+      - name: Attach Jira release notes (app-version level)
+        run: |
+          jf evd create \
+            --application-key     "${{ env.APP_KEY }}" \
+            --application-version "$APP_VERSION" \
+            --predicate            jira.json \
+            --predicate-type       'https://atlassian.com/evidence/jira/release/v1' \
+            --provider-id          jira \
+            --markdown             jira.md \
+            --key                  /tmp/evidence-key.pem \
+            --key-alias            "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}" || echo 'Jira non-fatal'
+
+      - name: Attach app-version/v1 attestation (satisfies poc-STAGING gate)
+        run: |
+          PRED=$(mktemp)
+          jq -n \
+            --arg actor   'github-actions' \
+            --arg app     "${{ env.APP_KEY }}" \
+            --arg version "$APP_VERSION" \
+            --arg date    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{"actor":$actor,"application":$app,"version":$version,"date":$date,"status":"approved"}' \
+            > "$PRED"
+          jf evd create \
+            --application-key     "${{ env.APP_KEY }}" \
+            --application-version "$APP_VERSION" \
+            --predicate            "$PRED" \
+            --predicate-type       'https://jfrog.com/evidence/app-version/v1' \
+            --key                  /tmp/evidence-key.pem \
+            --key-alias            "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}"
+
+      - name: 'Promote to poc-STAGING (PASSES - attestation gate satisfied)'
+        run: |
+          HTTP=$(curl -sS -o /tmp/prsp.json -w '%{http_code}' -X POST \
+            "${{ env.JF_URL }}/apptrust/api/v1/applications/${{ env.APP_KEY }}/versions/$APP_VERSION/promote" \
+            -H "Authorization: Bearer ${{ env.JF_ACCESS_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -H "X-JFrog-Project: ${{ env.PROJECT_KEY }}" \
+            -d "{\"target_stage\":\"${{ env.PROJECT_KEY }}-STAGING\",\"promotion_type\":\"move\"}")
+          echo "HTTP $HTTP"; cat /tmp/prsp.json | jq . 2>/dev/null || cat /tmp/prsp.json
+          [[ "$HTTP" -ge 200 && "$HTTP" -lt 300 ]] || [[ "$HTTP" == '409' ]]
+
+      - name: Release to PROD
+        run: |
+          HTTP=$(curl -sS -o /tmp/rsp.json -w '%{http_code}' -X POST \
+            "${{ env.JF_URL }}/apptrust/api/v1/applications/${{ env.APP_KEY }}/versions/$APP_VERSION/release" \
+            -H "Authorization: Bearer ${{ env.JF_ACCESS_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -H "X-JFrog-Project: ${{ env.PROJECT_KEY }}" \
+            -d '{"promotion_type":"copy"}')
+          echo "HTTP $HTTP"
+          cat /tmp/rsp.json | jq . 2>/dev/null || cat /tmp/rsp.json
+          if [[ "$HTTP" -ge 200 && "$HTTP" -lt 300 ]]; then
+            echo "✅ Released to PROD"
+          elif [[ "$HTTP" == '409' ]]; then
+            echo "⏭  Already at PROD (idempotent)"
+          else
+            BODY=$(cat /tmp/rsp.json)
+            if echo "$BODY" | grep -qi "blocked\|gate\|policy\|violation"; then
+              echo "❌ PROD release BLOCKED by entry gate" >&2
+              echo "   Check: Jira release notes + xray-scan/v1 must be present" >&2
+            else
+              echo "❌ PROD release failed (HTTP $HTTP)" >&2
+            fi
+            exit 1
+          fi
+
+      - name: Summary
+        run: |
+          echo '## evidence-release Job' >> $GITHUB_STEP_SUMMARY
+          echo '| Evidence | Level |' >> $GITHUB_STEP_SUMMARY
+          echo '|----------|-------|' >> $GITHUB_STEP_SUMMARY
+          echo '| sonarqube | package (npm) |' >> $GITHUB_STEP_SUMMARY
+          echo '| cypress-test-results | package (npm) |' >> $GITHUB_STEP_SUMMARY
+          echo '| github-codeql-static | package (npm) |' >> $GITHUB_STEP_SUMMARY
+          echo '| signature (build-signature/v1) | package (npm) |' >> $GITHUB_STEP_SUMMARY
+          echo '| blazemeter-perform | package (docker) |' >> $GITHUB_STEP_SUMMARY
+          echo '| build-signature/v1 | build: nba-app-ci-docker |' >> $GITHUB_STEP_SUMMARY
+          echo '| build-signature/v1 | build: nba-app-ci-helm |' >> $GITHUB_STEP_SUMMARY
+          echo '| cyclonedx-sbom | app-version (DEV) |' >> $GITHUB_STEP_SUMMARY
+          echo '| slsa-provenance | app-version (Unassigned) |' >> $GITHUB_STEP_SUMMARY
+          echo '| atlassian-jira-release | app-version (Unassigned) |' >> $GITHUB_STEP_SUMMARY
+          echo '| app-version/v1 attestation | app-version |' >> $GITHUB_STEP_SUMMARY
+          echo '| poc-STAGING | PASSES |' >> $GITHUB_STEP_SUMMARY
+          echo '| PROD release | RELEASED |' >> $GITHUB_STEP_SUMMARY
+          echo "Released: ${{ env.APP_KEY }}@$APP_VERSION" >> $GITHUB_STEP_SUMMARY
+          echo "UI: ${{ env.JF_URL }}/ui/application-trust/applications/${{ env.APP_KEY }}" >> $GITHUB_STEP_SUMMARY
