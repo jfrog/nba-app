@@ -11,13 +11,16 @@
 #                     -> Helm build info + build-signature/v1 evidence
 #   evidence-release: attach 7+ evidence types -> PASSES <PROJECT_KEY>-STAGING -> PROD
 #
-# Runs inside this repo (jfrog/nba-app) against ONE JFrog environment per branch.
+# Fork this repo once and run it from your fork's main, against any of your environments:
+# Actions → AppTrust CVE Gate Demo → Run workflow, with the inputs
+#   jfrog_url    your golden-demo environment's URL (required)
+#   project_key  the JFrog Project it was hydrated in (default golden-demo; older
+#                environments used poc — the golden-demo walkthrough shows which)
 # Manual only (workflow_dispatch) — it never runs on push.
 #
 # Prereqs: the target JPD was hydrated by golden-demo's AppTrust flavor
 #          (make create_repos + make apptrust_setup: project, repos, stages, apps, gates).
-# Per branch (edit below): JF_URL — your environment's URL.
-# Repo secrets (set once, shared by every branch):
+# Repo secrets (set once on your fork, shared by every environment):
 #   JFROG_PASSWORD       admin password of the environment (the same for every golden-demo env)
 #   EVIDENCE_PRIVATE_KEY a private key (ed25519) you generate once:
 #                          openssl genpkey -algorithm ED25519 -out evidence-key.pem
@@ -29,21 +32,33 @@
 # Optional secret: EXTRA_CA_CERT (TLS-intercepting proxy)
 
 name: AppTrust CVE Gate Demo
+run-name: AppTrust CVE Gate Demo → ${{ inputs.jfrog_url || 'JF_URL in the workflow' }} (${{ inputs.project_key || vars.PROJECT_KEY || 'golden-demo' }})
 
 on:
   workflow_dispatch:
+    inputs:
+      jfrog_url:
+        description: "Your golden-demo environment's URL, e.g. https://z0abc.jfrogdev.org"
+        required: true
+        type: string
+      project_key:
+        description: "JFrog Project the environment was hydrated in (golden-demo; older environments: poc)"
+        required: false
+        default: golden-demo
+        type: string
 
 env:
-  # >>> EDIT PER BRANCH: the base URL of your golden-demo environment <<<
-  JF_URL:        https://REPLACE-WITH-YOUR-JPD.jfrogdev.org
+  # The environment's URL: the jfrog_url input. The fallback is only for older
+  # per-environment branches that edited this line instead.
+  JF_URL:        ${{ inputs.jfrog_url || 'https://REPLACE-WITH-YOUR-JPD.jfrogdev.org' }}
   APP_KEY:       nba-app
   # Every name below derives from PROJECT_KEY, the JFrog Project golden-demo hydrated the
   # environment in (poc-starter's POC_PROJECT_KEY): <key>-npm-local, <key>-QA, ...
-  PROJECT_KEY:   ${{ vars.PROJECT_KEY || 'golden-demo' }}
-  REPO_LOCAL:    ${{ format('{0}-npm-local', vars.PROJECT_KEY || 'golden-demo') }}
-  REPO_VIRTUAL:  ${{ format('{0}-npm', vars.PROJECT_KEY || 'golden-demo') }}
-  DOCKER_REPO:   ${{ format('{0}-docker-local', vars.PROJECT_KEY || 'golden-demo') }}
-  HELM_REPO:     ${{ format('{0}-helm-local', vars.PROJECT_KEY || 'golden-demo') }}
+  PROJECT_KEY:   ${{ inputs.project_key || vars.PROJECT_KEY || 'golden-demo' }}
+  REPO_LOCAL:    ${{ format('{0}-npm-local', inputs.project_key || vars.PROJECT_KEY || 'golden-demo') }}
+  REPO_VIRTUAL:  ${{ format('{0}-npm', inputs.project_key || vars.PROJECT_KEY || 'golden-demo') }}
+  DOCKER_REPO:   ${{ format('{0}-docker-local', inputs.project_key || vars.PROJECT_KEY || 'golden-demo') }}
+  HELM_REPO:     ${{ format('{0}-helm-local', inputs.project_key || vars.PROJECT_KEY || 'golden-demo') }}
 
 jobs:
   v-build:
@@ -80,7 +95,7 @@ jobs:
           JFROG_USER: ${{ vars.JFROG_USER || 'admin' }}
         run: |
           case "$JF_URL" in
-            *REPLACE-WITH-YOUR-JPD*) echo "::error::Edit JF_URL at the top of this workflow to your environment's URL"; exit 1 ;;
+            *REPLACE-WITH-YOUR-JPD*) echo "::error::Run the workflow with the jfrog_url input set to your environment's URL"; exit 1 ;;
           esac
           [ -n "$JFROG_PASSWORD" ] || { echo "::error::Add the JFROG_PASSWORD repository secret"; exit 1; }
           # audience *@* is required: AppTrust rejects tokens limited to jfrt/jfac/jfxr.
@@ -102,7 +117,7 @@ jobs:
           EVIDENCE_PRIVATE_KEY: ${{ secrets.EVIDENCE_PRIVATE_KEY }}
         run: |
           [ -n "$EVIDENCE_PRIVATE_KEY" ] || { echo "::error::Add the EVIDENCE_PRIVATE_KEY repository secret (see the header of this workflow)"; exit 1; }
-          ALIAS="${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}"
+          ALIAS="${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', inputs.project_key || vars.PROJECT_KEY || 'golden-demo') }}"
           printf '%s\n' "$EVIDENCE_PRIVATE_KEY" > /tmp/evidence-key-reg.pem
           openssl pkey -in /tmp/evidence-key-reg.pem -pubout -out /tmp/evidence-pub-reg.pem
           AUTH="Authorization: Bearer $JF_ACCESS_TOKEN"
@@ -204,7 +219,7 @@ jobs:
             --predicate      "$XRAY_PRED" \
             --predicate-type 'https://jfrog.com/evidence/xray-scan/v1' \
             --key            /tmp/evidence-key.pem \
-            --key-alias      "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}" \
+            --key-alias      "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', inputs.project_key || vars.PROJECT_KEY || 'golden-demo') }}" \
             --project        "${{ env.PROJECT_KEY }}"
 
       - name: Create AppTrust version
@@ -293,7 +308,7 @@ jobs:
           JFROG_USER: ${{ vars.JFROG_USER || 'admin' }}
         run: |
           case "$JF_URL" in
-            *REPLACE-WITH-YOUR-JPD*) echo "::error::Edit JF_URL at the top of this workflow to your environment's URL"; exit 1 ;;
+            *REPLACE-WITH-YOUR-JPD*) echo "::error::Run the workflow with the jfrog_url input set to your environment's URL"; exit 1 ;;
           esac
           [ -n "$JFROG_PASSWORD" ] || { echo "::error::Add the JFROG_PASSWORD repository secret"; exit 1; }
           # audience *@* is required: AppTrust rejects tokens limited to jfrt/jfac/jfxr.
@@ -439,7 +454,7 @@ jobs:
             --predicate      "$XRAY_PRED" \
             --predicate-type 'https://jfrog.com/evidence/xray-scan/v1' \
             --key            /tmp/evidence-key.pem \
-            --key-alias      "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}" \
+            --key-alias      "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', inputs.project_key || vars.PROJECT_KEY || 'golden-demo') }}" \
             --project        "${{ env.PROJECT_KEY }}"
 
       - name: Summary
@@ -494,7 +509,7 @@ jobs:
           JFROG_USER: ${{ vars.JFROG_USER || 'admin' }}
         run: |
           case "$JF_URL" in
-            *REPLACE-WITH-YOUR-JPD*) echo "::error::Edit JF_URL at the top of this workflow to your environment's URL"; exit 1 ;;
+            *REPLACE-WITH-YOUR-JPD*) echo "::error::Run the workflow with the jfrog_url input set to your environment's URL"; exit 1 ;;
           esac
           [ -n "$JFROG_PASSWORD" ] || { echo "::error::Add the JFROG_PASSWORD repository secret"; exit 1; }
           # audience *@* is required: AppTrust rejects tokens limited to jfrt/jfac/jfxr.
@@ -620,7 +635,7 @@ jobs:
             --build-number    "$BUILD_NUMBER" \
             --project         "${{ env.PROJECT_KEY }}" \
             --key             /tmp/evidence-key.pem \
-            --key-alias       "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}"
+            --key-alias       "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', inputs.project_key || vars.PROJECT_KEY || 'golden-demo') }}"
 
       - name: Summary
         run: |
@@ -669,7 +684,7 @@ jobs:
           JFROG_USER: ${{ vars.JFROG_USER || 'admin' }}
         run: |
           case "$JF_URL" in
-            *REPLACE-WITH-YOUR-JPD*) echo "::error::Edit JF_URL at the top of this workflow to your environment's URL"; exit 1 ;;
+            *REPLACE-WITH-YOUR-JPD*) echo "::error::Run the workflow with the jfrog_url input set to your environment's URL"; exit 1 ;;
           esac
           [ -n "$JFROG_PASSWORD" ] || { echo "::error::Add the JFROG_PASSWORD repository secret"; exit 1; }
           # audience *@* is required: AppTrust rejects tokens limited to jfrt/jfac/jfxr.
@@ -756,7 +771,7 @@ jobs:
             --build-number    "$BUILD_NUMBER" \
             --project         "${{ env.PROJECT_KEY }}" \
             --key             /tmp/evidence-key.pem \
-            --key-alias       "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}"
+            --key-alias       "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', inputs.project_key || vars.PROJECT_KEY || 'golden-demo') }}"
 
       - name: Summary
         run: |
@@ -801,7 +816,7 @@ jobs:
           JFROG_USER: ${{ vars.JFROG_USER || 'admin' }}
         run: |
           case "$JF_URL" in
-            *REPLACE-WITH-YOUR-JPD*) echo "::error::Edit JF_URL at the top of this workflow to your environment's URL"; exit 1 ;;
+            *REPLACE-WITH-YOUR-JPD*) echo "::error::Run the workflow with the jfrog_url input set to your environment's URL"; exit 1 ;;
           esac
           [ -n "$JFROG_PASSWORD" ] || { echo "::error::Add the JFROG_PASSWORD repository secret"; exit 1; }
           # audience *@* is required: AppTrust rejects tokens limited to jfrt/jfac/jfxr.
@@ -861,7 +876,7 @@ jobs:
             --provider-id        github \
             --markdown           results-javascript/javascript-report.md \
             --key                /tmp/evidence-key.pem \
-            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}" \
+            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', inputs.project_key || vars.PROJECT_KEY || 'golden-demo') }}" \
             --project            "${{ env.PROJECT_KEY }}" || echo 'CodeQL non-fatal'
 
       - name: Attach Cypress E2E tests (package level)
@@ -876,7 +891,7 @@ jobs:
             --provider-id        cypress \
             --markdown           reports/cypress-results.md \
             --key                /tmp/evidence-key.pem \
-            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}" \
+            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', inputs.project_key || vars.PROJECT_KEY || 'golden-demo') }}" \
             --project            "${{ env.PROJECT_KEY }}" || echo 'Cypress non-fatal'
 
       - name: Attach SonarQube coverage (package level)
@@ -891,7 +906,7 @@ jobs:
             --provider-id        sonar \
             --markdown           .jfrog/evidence/sonarqube-coverage.md \
             --key                /tmp/evidence-key.pem \
-            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}" \
+            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', inputs.project_key || vars.PROJECT_KEY || 'golden-demo') }}" \
             --project            "${{ env.PROJECT_KEY }}" || echo 'SonarQube non-fatal'
 
       - name: Attach signature/v1 (npm package level)
@@ -905,7 +920,7 @@ jobs:
             --predicate          sign_npm.json \
             --predicate-type     'https://jfrog.com/evidence/signature/v1' \
             --key                /tmp/evidence-key.pem \
-            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}" \
+            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', inputs.project_key || vars.PROJECT_KEY || 'golden-demo') }}" \
             --project            "${{ env.PROJECT_KEY }}" || echo 'npm signature non-fatal'
 
       - name: Attach build-signature/v1 (nba-app-ci npm build)
@@ -918,7 +933,7 @@ jobs:
             --predicate      sign_build.json \
             --predicate-type 'https://jfrog.com/evidence/build-signature/v1' \
             --key            /tmp/evidence-key.pem \
-            --key-alias      "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}" \
+            --key-alias      "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', inputs.project_key || vars.PROJECT_KEY || 'golden-demo') }}" \
             --project        "${{ env.PROJECT_KEY }}" || echo 'npm build-sig non-fatal'
 
       - name: Attach BlazeMeter performance (docker package level)
@@ -933,7 +948,7 @@ jobs:
             --provider-id        blazemeter \
             --markdown           blazemeter-results.md \
             --key                /tmp/evidence-key.pem \
-            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}" \
+            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', inputs.project_key || vars.PROJECT_KEY || 'golden-demo') }}" \
             --project            "${{ env.PROJECT_KEY }}" || echo 'BlazeMeter non-fatal'
 
       - name: Create AppTrust version (all 3 builds as sources)
@@ -1023,7 +1038,7 @@ jobs:
             --predicate            cyclonedx-sbom.json \
             --predicate-type       'https://cyclonedx.org/bom/v1.4' \
             --key                  /tmp/evidence-key.pem \
-            --key-alias            "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}" || echo 'CycloneDX non-fatal'
+            --key-alias            "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', inputs.project_key || vars.PROJECT_KEY || 'golden-demo') }}" || echo 'CycloneDX non-fatal'
 
       - name: Attach SLSA provenance (app-version level)
         run: |
@@ -1035,7 +1050,7 @@ jobs:
             --provider-id          github \
             --markdown             slsa.md \
             --key                  /tmp/evidence-key.pem \
-            --key-alias            "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}" || echo 'SLSA non-fatal'
+            --key-alias            "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', inputs.project_key || vars.PROJECT_KEY || 'golden-demo') }}" || echo 'SLSA non-fatal'
 
       - name: Attach Jira release notes (app-version level)
         run: |
@@ -1047,7 +1062,7 @@ jobs:
             --provider-id          jira \
             --markdown             jira.md \
             --key                  /tmp/evidence-key.pem \
-            --key-alias            "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}" || echo 'Jira non-fatal'
+            --key-alias            "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', inputs.project_key || vars.PROJECT_KEY || 'golden-demo') }}" || echo 'Jira non-fatal'
 
       - name: Attach app-version/v1 attestation (satisfies ${{ env.PROJECT_KEY }}-STAGING gate)
         run: |
@@ -1065,7 +1080,7 @@ jobs:
             --predicate            "$PRED" \
             --predicate-type       'https://jfrog.com/evidence/app-version/v1' \
             --key                  /tmp/evidence-key.pem \
-            --key-alias            "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}"
+            --key-alias            "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', inputs.project_key || vars.PROJECT_KEY || 'golden-demo') }}"
 
       - name: 'Promote to ${{ env.PROJECT_KEY }}-STAGING (PASSES - attestation gate satisfied)'
         run: |
