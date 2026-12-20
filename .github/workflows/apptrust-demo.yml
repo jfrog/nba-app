@@ -2,14 +2,14 @@
 #
 # 5-job pipeline (mirrors real nba-app CI):
 #   v-build:          npm build as-is, scan (baseline — shows upstream CVEs)
-#                     -> BLOCKED at poc-QA (CVE violations)
+#                     -> BLOCKED at <PROJECT_KEY>-QA (CVE violations)
 #   v-fixed:          pin 5 critical CVE deps, bump patch version
-#                     -> PASSES poc-QA, BLOCKED at poc-STAGING (no attestation)
-#   build-docker:     build Docker image (Dockerfile.prebuilt), push to poc-docker-local
+#                     -> PASSES <PROJECT_KEY>-QA, BLOCKED at <PROJECT_KEY>-STAGING (no attestation)
+#   build-docker:     build Docker image (Dockerfile.prebuilt), push to <PROJECT_KEY>-docker-local
 #                     -> Docker build info + build-signature/v1 evidence
-#   build-helm:       package Helm chart, push to poc-helm-local (OCI)
+#   build-helm:       package Helm chart, push to <PROJECT_KEY>-helm-local (OCI)
 #                     -> Helm build info + build-signature/v1 evidence
-#   evidence-release: attach 7+ evidence types -> PASSES poc-STAGING -> PROD
+#   evidence-release: attach 7+ evidence types -> PASSES <PROJECT_KEY>-STAGING -> PROD
 #
 # Runs inside this repo (jfrog/nba-app) against ONE JFrog environment per branch.
 # Manual only (workflow_dispatch) — it never runs on push.
@@ -22,8 +22,10 @@
 #   EVIDENCE_PRIVATE_KEY a private key (ed25519) you generate once:
 #                          openssl genpkey -algorithm ED25519 -out evidence-key.pem
 #                        its public key is registered on the JPD by the first job.
-# Repo variables (optional): JFROG_USER (default admin), PROJECT_KEY (default poc),
-#                            EVIDENCE_KEY_ALIAS (default poc-evidence-key)
+# Repo variables (optional): JFROG_USER (default admin), PROJECT_KEY (default golden-demo —
+#                            the project golden-demo's AppTrust hydration uses; environments
+#                            hydrated before it used poc), EVIDENCE_KEY_ALIAS
+#                            (default <PROJECT_KEY>-evidence-key)
 # Optional secret: EXTRA_CA_CERT (TLS-intercepting proxy)
 
 name: AppTrust CVE Gate Demo
@@ -35,11 +37,13 @@ env:
   # >>> EDIT PER BRANCH: the base URL of your golden-demo environment <<<
   JF_URL:        https://REPLACE-WITH-YOUR-JPD.jfrogdev.org
   APP_KEY:       nba-app
-  PROJECT_KEY:   ${{ vars.PROJECT_KEY || 'poc' }}
-  REPO_LOCAL:    poc-npm-local
-  REPO_VIRTUAL:  poc-npm
-  DOCKER_REPO:   poc-docker-local
-  HELM_REPO:     poc-helm-local
+  # Every name below derives from PROJECT_KEY, the JFrog Project golden-demo hydrated the
+  # environment in (poc-starter's POC_PROJECT_KEY): <key>-npm-local, <key>-QA, ...
+  PROJECT_KEY:   ${{ vars.PROJECT_KEY || 'golden-demo' }}
+  REPO_LOCAL:    ${{ format('{0}-npm-local', vars.PROJECT_KEY || 'golden-demo') }}
+  REPO_VIRTUAL:  ${{ format('{0}-npm', vars.PROJECT_KEY || 'golden-demo') }}
+  DOCKER_REPO:   ${{ format('{0}-docker-local', vars.PROJECT_KEY || 'golden-demo') }}
+  HELM_REPO:     ${{ format('{0}-helm-local', vars.PROJECT_KEY || 'golden-demo') }}
 
 jobs:
   v-build:
@@ -98,7 +102,7 @@ jobs:
           EVIDENCE_PRIVATE_KEY: ${{ secrets.EVIDENCE_PRIVATE_KEY }}
         run: |
           [ -n "$EVIDENCE_PRIVATE_KEY" ] || { echo "::error::Add the EVIDENCE_PRIVATE_KEY repository secret (see the header of this workflow)"; exit 1; }
-          ALIAS="${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}"
+          ALIAS="${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}"
           printf '%s\n' "$EVIDENCE_PRIVATE_KEY" > /tmp/evidence-key-reg.pem
           openssl pkey -in /tmp/evidence-key-reg.pem -pubout -out /tmp/evidence-pub-reg.pem
           AUTH="Authorization: Bearer $JF_ACCESS_TOKEN"
@@ -200,7 +204,7 @@ jobs:
             --predicate      "$XRAY_PRED" \
             --predicate-type 'https://jfrog.com/evidence/xray-scan/v1' \
             --key            /tmp/evidence-key.pem \
-            --key-alias      "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}" \
+            --key-alias      "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}" \
             --project        "${{ env.PROJECT_KEY }}"
 
       - name: Create AppTrust version
@@ -224,7 +228,7 @@ jobs:
           echo "HTTP $HTTP"; cat /tmp/at_resp.json | jq . 2>/dev/null || cat /tmp/at_resp.json
           [[ "$HTTP" -lt 300 || "$HTTP" == '409' ]] || echo "WARNING: Version creation HTTP $HTTP (continuing)"
 
-      - name: 'Promote: DEV -> poc-QA (informational — may BLOCK)'
+      - name: 'Promote: DEV -> ${{ env.PROJECT_KEY }}-QA (informational — may BLOCK)'
         env:
           APP_VERSION: ${{ steps.read-version.outputs.version }}
         run: |
@@ -417,7 +421,7 @@ jobs:
           echo "${{ secrets.EVIDENCE_PRIVATE_KEY }}" > /tmp/evidence-key.pem
           chmod 600 /tmp/evidence-key.pem
 
-      - name: Attach xray-scan/v1 badge (satisfies poc-QA CVE gate)
+      - name: Attach xray-scan/v1 badge (satisfies ${{ env.PROJECT_KEY }}-QA CVE gate)
         if: steps.xray-scan.outputs.scan-clean == 'true'
         env:
           BUILD_NAME:   nba-app-ci
@@ -435,7 +439,7 @@ jobs:
             --predicate      "$XRAY_PRED" \
             --predicate-type 'https://jfrog.com/evidence/xray-scan/v1' \
             --key            /tmp/evidence-key.pem \
-            --key-alias      "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}" \
+            --key-alias      "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}" \
             --project        "${{ env.PROJECT_KEY }}"
 
       - name: Summary
@@ -447,8 +451,8 @@ jobs:
           echo '|-------|-------|' >> $GITHUB_STEP_SUMMARY
           echo "| Version | $APP_VERSION |" >> $GITHUB_STEP_SUMMARY
           echo '| CVE fix | Pinned mongoose@8.9.5 + nodemailer-mailgun-transport@2.1.5 (5 critical CVEs) |' >> $GITHUB_STEP_SUMMARY
-          echo '| poc-QA  | PASSES (xray-scan/v1 badge present) |' >> $GITHUB_STEP_SUMMARY
-          echo '| poc-STAGING | BLOCKED (awaiting evidence-release job) |' >> $GITHUB_STEP_SUMMARY
+          echo "| ${PROJECT_KEY}-QA  | PASSES (xray-scan/v1 badge present) |" >> $GITHUB_STEP_SUMMARY
+          echo "| ${PROJECT_KEY}-STAGING | BLOCKED (awaiting evidence-release job) |" >> $GITHUB_STEP_SUMMARY
 
   build-docker:
     name: 'build-docker'
@@ -616,7 +620,7 @@ jobs:
             --build-number    "$BUILD_NUMBER" \
             --project         "${{ env.PROJECT_KEY }}" \
             --key             /tmp/evidence-key.pem \
-            --key-alias       "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}"
+            --key-alias       "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}"
 
       - name: Summary
         run: |
@@ -752,7 +756,7 @@ jobs:
             --build-number    "$BUILD_NUMBER" \
             --project         "${{ env.PROJECT_KEY }}" \
             --key             /tmp/evidence-key.pem \
-            --key-alias       "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}"
+            --key-alias       "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}"
 
       - name: Summary
         run: |
@@ -857,7 +861,7 @@ jobs:
             --provider-id        github \
             --markdown           results-javascript/javascript-report.md \
             --key                /tmp/evidence-key.pem \
-            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}" \
+            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}" \
             --project            "${{ env.PROJECT_KEY }}" || echo 'CodeQL non-fatal'
 
       - name: Attach Cypress E2E tests (package level)
@@ -872,7 +876,7 @@ jobs:
             --provider-id        cypress \
             --markdown           reports/cypress-results.md \
             --key                /tmp/evidence-key.pem \
-            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}" \
+            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}" \
             --project            "${{ env.PROJECT_KEY }}" || echo 'Cypress non-fatal'
 
       - name: Attach SonarQube coverage (package level)
@@ -887,7 +891,7 @@ jobs:
             --provider-id        sonar \
             --markdown           .jfrog/evidence/sonarqube-coverage.md \
             --key                /tmp/evidence-key.pem \
-            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}" \
+            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}" \
             --project            "${{ env.PROJECT_KEY }}" || echo 'SonarQube non-fatal'
 
       - name: Attach signature/v1 (npm package level)
@@ -901,7 +905,7 @@ jobs:
             --predicate          sign_npm.json \
             --predicate-type     'https://jfrog.com/evidence/signature/v1' \
             --key                /tmp/evidence-key.pem \
-            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}" \
+            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}" \
             --project            "${{ env.PROJECT_KEY }}" || echo 'npm signature non-fatal'
 
       - name: Attach build-signature/v1 (nba-app-ci npm build)
@@ -914,7 +918,7 @@ jobs:
             --predicate      sign_build.json \
             --predicate-type 'https://jfrog.com/evidence/build-signature/v1' \
             --key            /tmp/evidence-key.pem \
-            --key-alias      "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}" \
+            --key-alias      "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}" \
             --project        "${{ env.PROJECT_KEY }}" || echo 'npm build-sig non-fatal'
 
       - name: Attach BlazeMeter performance (docker package level)
@@ -929,7 +933,7 @@ jobs:
             --provider-id        blazemeter \
             --markdown           blazemeter-results.md \
             --key                /tmp/evidence-key.pem \
-            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}" \
+            --key-alias          "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}" \
             --project            "${{ env.PROJECT_KEY }}" || echo 'BlazeMeter non-fatal'
 
       - name: Create AppTrust version (all 3 builds as sources)
@@ -960,7 +964,7 @@ jobs:
           echo "HTTP $HTTP"; cat /tmp/at_resp.json | jq . 2>/dev/null || cat /tmp/at_resp.json
           [[ "$HTTP" -lt 300 || "$HTTP" == '409' ]] || exit 1
 
-      - name: 'Promote: DEV -> poc-QA (PASSES) -> poc-STAGING (BLOCKED until evidence)'
+      - name: 'Promote: DEV -> ${{ env.PROJECT_KEY }}-QA (PASSES) -> ${{ env.PROJECT_KEY }}-STAGING (BLOCKED until evidence)'
         run: |
           for STAGE in DEV "${{ env.PROJECT_KEY }}-QA" "${{ env.PROJECT_KEY }}-STAGING"; do
             echo "Promoting ${{ env.APP_KEY }}@$APP_VERSION -> $STAGE"
@@ -1019,7 +1023,7 @@ jobs:
             --predicate            cyclonedx-sbom.json \
             --predicate-type       'https://cyclonedx.org/bom/v1.4' \
             --key                  /tmp/evidence-key.pem \
-            --key-alias            "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}" || echo 'CycloneDX non-fatal'
+            --key-alias            "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}" || echo 'CycloneDX non-fatal'
 
       - name: Attach SLSA provenance (app-version level)
         run: |
@@ -1031,7 +1035,7 @@ jobs:
             --provider-id          github \
             --markdown             slsa.md \
             --key                  /tmp/evidence-key.pem \
-            --key-alias            "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}" || echo 'SLSA non-fatal'
+            --key-alias            "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}" || echo 'SLSA non-fatal'
 
       - name: Attach Jira release notes (app-version level)
         run: |
@@ -1043,9 +1047,9 @@ jobs:
             --provider-id          jira \
             --markdown             jira.md \
             --key                  /tmp/evidence-key.pem \
-            --key-alias            "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}" || echo 'Jira non-fatal'
+            --key-alias            "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}" || echo 'Jira non-fatal'
 
-      - name: Attach app-version/v1 attestation (satisfies poc-STAGING gate)
+      - name: Attach app-version/v1 attestation (satisfies ${{ env.PROJECT_KEY }}-STAGING gate)
         run: |
           PRED=$(mktemp)
           jq -n \
@@ -1061,9 +1065,9 @@ jobs:
             --predicate            "$PRED" \
             --predicate-type       'https://jfrog.com/evidence/app-version/v1' \
             --key                  /tmp/evidence-key.pem \
-            --key-alias            "${{ vars.EVIDENCE_KEY_ALIAS || 'poc-evidence-key' }}"
+            --key-alias            "${{ vars.EVIDENCE_KEY_ALIAS || format('{0}-evidence-key', vars.PROJECT_KEY || 'golden-demo') }}"
 
-      - name: 'Promote to poc-STAGING (PASSES - attestation gate satisfied)'
+      - name: 'Promote to ${{ env.PROJECT_KEY }}-STAGING (PASSES - attestation gate satisfied)'
         run: |
           HTTP=$(curl -sS -o /tmp/prsp.json -w '%{http_code}' -X POST \
             "${{ env.JF_URL }}/apptrust/api/v1/applications/${{ env.APP_KEY }}/versions/$APP_VERSION/promote" \
@@ -1115,7 +1119,7 @@ jobs:
           echo '| slsa-provenance | app-version (Unassigned) |' >> $GITHUB_STEP_SUMMARY
           echo '| atlassian-jira-release | app-version (Unassigned) |' >> $GITHUB_STEP_SUMMARY
           echo '| app-version/v1 attestation | app-version |' >> $GITHUB_STEP_SUMMARY
-          echo '| poc-STAGING | PASSES |' >> $GITHUB_STEP_SUMMARY
+          echo "| ${PROJECT_KEY}-STAGING | PASSES |" >> $GITHUB_STEP_SUMMARY
           echo '| PROD release | RELEASED |' >> $GITHUB_STEP_SUMMARY
           echo "Released: ${{ env.APP_KEY }}@$APP_VERSION" >> $GITHUB_STEP_SUMMARY
           echo "UI: ${{ env.JF_URL }}/ui/application-trust/applications/${{ env.APP_KEY }}" >> $GITHUB_STEP_SUMMARY
