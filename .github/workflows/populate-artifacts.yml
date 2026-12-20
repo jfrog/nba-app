@@ -1,0 +1,112 @@
+# JAS demo — push sample Docker images to a golden-demo environment
+#
+# The Docker half of golden-demo's JAS use case (poc-starter's `make populate_artifacts`, which
+# needs a Docker daemon the golden-demo cluster doesn't allow). golden-demo's hydration already
+# created <project>-docker-local and enabled the JAS scanners on it (`make create_repos` +
+# `make xray_setup`); this pulls each image in .github/jas/images.txt from Docker Hub, pushes it
+# there and asks Xray to index the repo, so the images show up with contextual analysis,
+# secrets and exposures results.
+#
+# Fork this repo once and run it from your fork's main: Actions → JAS — push sample images →
+# Run workflow, with
+#   jfrog_url    your golden-demo environment's URL (required)
+#   project_key  the JFrog Project it was hydrated in (default golden-demo)
+# Repo secret (same as the AppTrust demo): JFROG_PASSWORD — the environment's admin password.
+# Repo variable (optional): JFROG_USER (default admin).
+# Optional secret: EXTRA_CA_CERT (TLS-intercepting proxy)
+
+name: JAS — push sample images
+run-name: JAS — push sample images → ${{ inputs.jfrog_url }} (${{ inputs.project_key || 'golden-demo' }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      jfrog_url:
+        description: "Your golden-demo environment's URL, e.g. https://z0abc.jfrogdev.org"
+        required: true
+        type: string
+      project_key:
+        description: "JFrog Project the environment was hydrated in"
+        required: false
+        default: golden-demo
+        type: string
+
+env:
+  JF_URL:      ${{ inputs.jfrog_url }}
+  PROJECT_KEY: ${{ inputs.project_key || 'golden-demo' }}
+  DOCKER_REPO: ${{ format('{0}-docker-local', inputs.project_key || 'golden-demo') }}
+
+jobs:
+  populate:
+    name: Push sample images
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trust extra CA (optional - TLS-intercepting proxy)
+        env:
+          EXTRA_CA_CERT: ${{ secrets.EXTRA_CA_CERT }}
+        run: |
+          [ -z "$EXTRA_CA_CERT" ] && exit 0
+          printf '%s\n' "$EXTRA_CA_CERT" > /tmp/extra-ca.pem
+          cat /etc/ssl/certs/ca-certificates.crt /tmp/extra-ca.pem > /tmp/ca-bundle.pem
+          echo "SSL_CERT_FILE=/tmp/ca-bundle.pem" >> "$GITHUB_ENV"
+          echo "CURL_CA_BUNDLE=/tmp/ca-bundle.pem" >> "$GITHUB_ENV"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Get JFrog access token
+        env:
+          JFROG_PASSWORD: ${{ secrets.JFROG_PASSWORD }}
+          JFROG_USER: ${{ vars.JFROG_USER || 'admin' }}
+        run: |
+          [ -n "$JFROG_PASSWORD" ] || { echo "::error::Add the JFROG_PASSWORD repository secret"; exit 1; }
+          TOKEN=$(curl -fsS -u "$JFROG_USER:$JFROG_PASSWORD" -X POST "${JF_URL%/}/access/api/v1/tokens" \
+            -d scope=applied-permissions/admin -d username="$JFROG_USER" -d expires_in=7200 \
+            --data-urlencode 'audience=*@*' | jq -r '.access_token // empty') || TOKEN=""
+          [ -n "$TOKEN" ] || { echo "::error::Could not get an access token from $JF_URL (wrong URL or password?)"; exit 1; }
+          echo "::add-mask::$TOKEN"
+          echo "JF_ACCESS_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+          echo "JFROG_USER=$JFROG_USER" >> "$GITHUB_ENV"
+
+      - name: Set up JFrog CLI
+        uses: jfrog/setup-jfrog-cli@v4
+
+      - name: Check the target repository exists
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $JF_ACCESS_TOKEN" \
+            "${JF_URL%/}/artifactory/api/repositories/${DOCKER_REPO}")
+          [ "$code" = "200" ] || { echo "::error::${DOCKER_REPO} not found on ${JF_URL} (HTTP $code) — add the JAS use case to the environment first (golden-demo → Hydrate more), and check project_key"; exit 1; }
+
+      - name: Pull, tag and push the sample images
+        run: |
+          REGISTRY=$(echo "$JF_URL" | sed -E 's#^https?://##; s#/.*##')
+          echo "$JF_ACCESS_TOKEN" | docker login "$REGISTRY" -u "$JFROG_USER" --password-stdin
+          pushed=0; failed=0
+          echo "### Images pushed to \`${DOCKER_REPO}\` on ${JF_URL}" >> "$GITHUB_STEP_SUMMARY"
+          while IFS= read -r image || [ -n "$image" ]; do
+            case "$image" in ''|'#'*) continue ;; esac
+            target="${REGISTRY}/${DOCKER_REPO}/${image}"
+            echo "::group::${image}"
+            if docker pull "docker.io/${image}" && docker tag "docker.io/${image}" "$target" && jf docker push "$target"; then
+              pushed=$((pushed + 1)); echo "- ✅ \`${image}\`" >> "$GITHUB_STEP_SUMMARY"
+            else
+              failed=$((failed + 1)); echo "- ❌ \`${image}\`" >> "$GITHUB_STEP_SUMMARY"
+              echo "::warning::Could not push ${image}"
+            fi
+            docker image rm -f "docker.io/${image}" "$target" >/dev/null 2>&1 || true   # keep runner disk free
+            echo "::endgroup::"
+          done < .github/jas/images.txt
+          echo "Pushed ${pushed}, failed ${failed}"
+          [ "$pushed" -gt 0 ] || { echo "::error::No image was pushed"; exit 1; }
+
+      - name: Ask Xray to index the repository
+        run: |
+          code=$(curl -s -o /tmp/index.json -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer $JF_ACCESS_TOKEN" -H "Content-Type: application/json" \
+            "${JF_URL%/}/xray/api/v1/index" -d "{\"repo_name\":\"${DOCKER_REPO}\",\"repo_type\":\"local\"}")
+          echo "HTTP $code: $(head -c 300 /tmp/index.json)"
+          {
+            echo ""
+            echo "Xray indexes the images within a few minutes: **Xray → Scans List → Repositories → ${DOCKER_REPO}**"
+            echo "(contextual analysis, secrets and exposures per image)."
+          } >> "$GITHUB_STEP_SUMMARY"

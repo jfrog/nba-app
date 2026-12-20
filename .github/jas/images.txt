@@ -1,0 +1,8 @@
+# Sample images for the golden-demo JAS use case (from poc-starter resources/images.txt).
+# One per line, Docker Hub names. populate-artifacts.yml pushes each to <project>-docker-local.
+jfrog/demo-security:latest
+webgoat/webgoat:v2025.3
+portainer/portainer:1.23.0
+grafana/mimir:r000-7235b03
+portainer/agent:2.13.0
+grafana/grafana:8.1.0
